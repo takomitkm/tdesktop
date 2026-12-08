@@ -72,6 +72,53 @@ enum HBitmapFormat {
 	HBitmapAlpha
 };
 
+// Windows 11 shows a system tooltip ("Close") for the caption buttons of a
+// window. The tooltip lives in a separate top-level window
+// (class 'MicrosoftWindowsTooltip', created by USER32 inside this process)
+// and is not destroyed when the owning window is hidden without being
+// deactivated. The leftover then stays on screen, on top of every other
+// window, until the process exits.
+//
+// See telegramdesktop/tdesktop#30465 and electron/electron#9943
+// (crbug.com/724538). Hide such orphans whenever our window goes away.
+void HideOrphanSystemTooltips(HWND owner) {
+	auto ownerRect = RECT{};
+	if (owner && !GetWindowRect(owner, &ownerRect)) {
+		return;
+	}
+	EnumThreadWindows(
+		GetCurrentThreadId(),
+		[](HWND hwnd, LPARAM param) -> BOOL {
+			const auto ownerRect = reinterpret_cast<const RECT*>(param);
+			wchar_t className[64] = {};
+			if (!GetClassNameW(hwnd, className, 64)) {
+				return TRUE;
+			}
+			if (wcscmp(className, L"MicrosoftWindowsTooltip") != 0) {
+				return TRUE;
+			}
+			if (ownerRect) {
+				RECT tooltipRect = {};
+				RECT intersection = {};
+				if (!GetWindowRect(hwnd, &tooltipRect)
+					|| !IntersectRect(&intersection, ownerRect, &tooltipRect)) {
+					return TRUE;
+				}
+			}
+			SetWindowPos(
+				hwnd,
+				nullptr,
+				0,
+				0,
+				0,
+				0,
+				SWP_HIDEWINDOW | SWP_NOSIZE | SWP_NOMOVE
+					| SWP_NOZORDER | SWP_NOACTIVATE);
+			return TRUE;
+		},
+		reinterpret_cast<LPARAM>(owner ? &ownerRect : nullptr));
+}
+
 class EventFilter final : public QAbstractNativeEventFilter {
 public:
 	explicit EventFilter(not_null<MainWindow*> window);
@@ -204,6 +251,7 @@ bool EventFilter::mainWindowEvent(
 			_window->shadowsActivate();
 		} else {
 			_window->shadowsDeactivate();
+			HideOrphanSystemTooltips(hWnd);
 		}
 	} return false;
 
@@ -212,6 +260,15 @@ bool EventFilter::mainWindowEvent(
 			if (wParam == SIZE_RESTORED && _window->windowState() == Qt::WindowNoState) {
 				_window->positionUpdated();
 			}
+			if (wParam == SIZE_MINIMIZED) {
+				HideOrphanSystemTooltips(hWnd);
+			}
+		}
+	} return false;
+
+	case WM_SHOWWINDOW: {
+		if (!wParam) {
+			HideOrphanSystemTooltips(hWnd);
 		}
 	} return false;
 
